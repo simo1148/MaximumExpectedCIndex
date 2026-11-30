@@ -236,12 +236,12 @@ def random_initialization_gamma_baseline_groups(Y, ipcw_weights, Sub, baseline="
     (a Weibull exponent and a Gompertz rate are not comparable numbers).
     Each group's survival curve is then anchored so that it passes through the median of
     its own weighted subsample:
-        (1 + theta_g * lambda * h(y_med_g; a)) ** (-k_g) = 0.5,
-    where H0(t) = lambda * h(t; a). The reference group has theta_ref = 1/k_ref, which
-    fixes lambda; the other groups' theta_g follow from their own medians.
+        (1 + c_g * h(y_med_g; a)) ** (-k_g) = 0.5,
+    where H0(t) = lambda * h(t; a) and c_g = theta_g * lambda is the combined scale, the
+    only scale the model identifies.
 
-    Returns log_k0s (dict), log_lambda0, log_a0, log_theta0s (dict, without the reference
-    group), in the format expected by estimation_gamma_baseline_groups.
+    Returns log_k0s (dict), log_a0, log_c0s (dict), in the format expected by
+    estimation_gamma_baseline_groups.
     """
     baseline = BASELINES[baseline]
     Y = np.asarray(Y, dtype=float)
@@ -249,7 +249,6 @@ def random_initialization_gamma_baseline_groups(Y, ipcw_weights, Sub, baseline="
     Sub = np.asarray(Sub)
 
     groups = list(np.unique(Sub))
-    ref_group = groups[0]
 
     # shared baseline shape, from a weighted subsample of the pooled data
     N = len(Y)
@@ -257,7 +256,7 @@ def random_initialization_gamma_baseline_groups(Y, ipcw_weights, Sub, baseline="
                            p=w / np.sum(w))
     log_a0, _ = baseline.param_estimation(Y[idx], w[idx], np.random.uniform(0.1, 2.0))
 
-    log_k0s, log_combined = {}, {}
+    log_k0s, log_c0s = {}, {}
     for g in groups:
         mask = Sub == g
         Y_g, w_g = Y[mask], w[mask]
@@ -267,33 +266,27 @@ def random_initialization_gamma_baseline_groups(Y, ipcw_weights, Sub, baseline="
         y_med = np.median(Y_g[idx_g])
 
         log_k_g = np.log(np.random.uniform(0.1, 2.0))
-        # combined scale theta_g * lambda that puts the median of S_g at y_med.
+        # combined scale c_g = theta_g * lambda that puts the median of S_g at y_med.
         # log_cum_hazard with log_lambda = 0 is log h(t; a).
         log_c_g = (np.log(np.expm1(np.log(2.0) * np.exp(-log_k_g)))
                    - baseline.log_cum_hazard(y_med, np.exp(log_a0), 0.0))
         log_k0s[g] = log_k_g
-        log_combined[g] = np.clip(log_c_g, -LOG_BOUND, LOG_BOUND)
+        log_c0s[g] = np.clip(log_c_g, -LOG_BOUND, LOG_BOUND)
 
-    # reference group: theta_ref = 1/k_ref  =>  lambda = c_ref * k_ref
-    log_lambda0 = np.clip(log_combined[ref_group] + log_k0s[ref_group], -LOG_BOUND, LOG_BOUND)
-    log_theta0s = {g: np.clip(log_combined[g] - log_lambda0, -LOG_BOUND, LOG_BOUND)
-                   for g in groups if g != ref_group}
-
-    return log_k0s, log_lambda0, log_a0, log_theta0s
+    return log_k0s, log_a0, log_c0s
 
 
-def estimation_gamma_baseline_groups(Y, ipcw_weights, Sub, log_k0s, log_lambda0, log_a0, log_theta0s=None, baseline="weibull", J=20):
+def estimation_gamma_baseline_groups(Y, ipcw_weights, Sub, log_k0s, log_a0, log_c0s, baseline="weibull", J=20):
     """
-    Gamma frailty per subpopulation with a shared baseline 
-    Identifiability: only the reference group has mean frailty 1 (theta_ref = 1/k_ref).
-    The other groups have free (k_g, theta_g); their mean frailty k_g * theta_g is their
-    risk relative to the reference group.
-
-    - k0s: dict {group: initial k}
-    - lambda0: initial baseline scale
-    - a0: initial baseline shape
-    - theta0s: optional dict {group: initial theta} for the non-reference groups
-      (default 1/k0, i.e. start from mean frailty 1)
+    Gamma frailty per subpopulation with a shared baseline.
+    The model only ever depends on the combined scales c_g = theta_g * lambda (together with the k_g and the baseline shape a), so the optimization is done over those. 
+    The split of c_g into theta_g and lambda is fixed afterwards by normalizing the mean frailty of the whole population to 1, sum_g p_g * k_g * theta_g = 1   =>   lambda = sum_g p_g * k_g * c_g, with p_g the share of group g. k_g * theta_g is then group g's risk relative to the entire population, consistent with the single population estimator.
+    The moments are each group's survival curve at its own quantiles, plus the pooled population survival sum_g p_g * S_g at the pooled quantiles, so the aggregate dispersion
+    (the variance of the population frailty) is something the objective pays for directly.
+    - log_k0s: dict {group: initial log k}
+    - log_a0: initial log baseline shape
+    - log_c0s: dict {group: initial log c_g}, with c_g = theta_g * lambda
+    - J is the number of quantiles used per moment block. Requires J >= 2.
     """
 
     baseline = BASELINES[baseline]
@@ -302,15 +295,14 @@ def estimation_gamma_baseline_groups(Y, ipcw_weights, Sub, log_k0s, log_lambda0,
     Sub = np.asarray(Sub)
 
     groups = list(np.unique(Sub))
-
-    ref_group = groups[0]
-    groups.remove(ref_group)
-    groups = [ref_group] + groups# reference is always at position 0
     n_sub = len(groups)
+    N = len(Y)
+    p = np.array([np.mean(Sub == g) for g in groups])
 
     base_percentiles = np.linspace(0.01, 0.95, J)
 
-    # empirical moments, stacked in the order of `groups`
+    # empirical moments: one block per group at its own quantiles, then the pooled
+    # population block at the pooled quantiles
     y_evals, m_hat = [], []
     for g in groups:
         mask = Sub == g
@@ -319,23 +311,27 @@ def estimation_gamma_baseline_groups(Y, ipcw_weights, Sub, log_k0s, log_lambda0,
         F_g = np.array([np.sum((Y_g <= y) * w_g) for y in y_g]) / mask.sum()
         y_evals.append(y_g)
         m_hat.append(np.clip(1.0 - F_g, 1e-8, 1.0))
+
+    y_pool = np.quantile(Y[w > 0], base_percentiles)
+    F_pool = np.array([np.sum((Y <= y) * w) for y in y_pool]) / N
+    m_hat.append(np.clip(1.0 - F_pool, 1e-8, 1.0))
     m_hat = np.concatenate(m_hat)
 
     # everything is optimized on the log scale
-    # x = [log_k_ref, log_k_2, ..., log_k_G, log_lambda, log_a, log_theta_2, ..., log_theta_G]
+    # x = [log_k_1, ..., log_k_G, log_a, log_c_1, ..., log_c_G]
     def unpack(x):
-        log_ks = x[:n_sub]
-        log_lam, log_a = x[n_sub], x[n_sub + 1]
-        # reference group is pinned to mean frailty 1: theta_ref = 1 / k_ref
-        log_thetas = np.concatenate([[-log_ks[0]], x[n_sub + 2:]])
-        return log_ks, log_thetas, log_lam, log_a
+        return x[:n_sub], x[n_sub], x[n_sub + 1:]
 
-    def calc_moment(log_ks, log_thetas, log_lam, log_a):
-        survs = []
-        for j in range(n_sub):
-            log_H = baseline.log_cum_hazard(y_evals[j], np.exp(log_a), log_lam)
-            survs.append(np.exp(_log_survival(log_ks[j], log_thetas[j], log_H)))
-        return np.concatenate(survs)
+    def calc_moment(log_ks, log_a, log_cs):
+        # c_g sits in the log_lambda slot of the baseline, so theta is 1 there
+        a = np.exp(log_a)
+        survs = [np.exp(_log_survival(log_ks[j], 0.0,
+                                      baseline.log_cum_hazard(y_evals[j], a, log_cs[j])))
+                 for j in range(n_sub)]
+        s_pool = sum(p[j] * np.exp(_log_survival(log_ks[j], 0.0,
+                                                 baseline.log_cum_hazard(y_pool, a, log_cs[j])))
+                     for j in range(n_sub))
+        return np.concatenate(survs + [s_pool])
 
     def objective(x, A):
         diff = m_hat - calc_moment(*unpack(x))
@@ -343,10 +339,8 @@ def estimation_gamma_baseline_groups(Y, ipcw_weights, Sub, log_k0s, log_lambda0,
 
     A = np.diag(1.0 / (m_hat ** 2 + 1e-8))
 
-    if log_theta0s is None:
-        log_theta0s = {g: -log_k0s[g] for g in groups[1:]}
-    x0 = np.array([log_k0s[g] for g in groups] + [log_lambda0, log_a0]
-                  + [log_theta0s[g] for g in groups[1:]], dtype=float)
+    x0 = np.array([log_k0s[g] for g in groups] + [log_a0]
+                  + [log_c0s[g] for g in groups], dtype=float)
     bounds = [(-LOG_BOUND, LOG_BOUND)] * len(x0)
 
     result = minimize(objective, x0, args=(A,), bounds=bounds, method="SLSQP",
@@ -354,24 +348,25 @@ def estimation_gamma_baseline_groups(Y, ipcw_weights, Sub, log_k0s, log_lambda0,
     if not result.success:
         print(f"Warning: Optimizer did not fully converge. Message: {result.message}")
 
-    log_ks, log_thetas, log_lam, log_a = unpack(result.x)
-    gammas = {g: GammaParams(k=np.exp(log_ks[j]), theta=np.exp(log_thetas[j])) for j, g in enumerate(groups)}
-    return gammas, baseline.params_class(alpha=np.exp(log_a), lambda_=np.exp(log_lam)), result.fun
+    log_ks, log_a, log_cs = unpack(result.x)
+    ks, cs = np.exp(log_ks), np.exp(log_cs)
+    # population mean frailty 1 fixes the split of c_g into theta_g * lambda
+    lambda_est = np.sum(p * ks * cs)
+    gammas = {g: GammaParams(k=ks[j], theta=cs[j] / lambda_est) for j, g in enumerate(groups)}
+    return gammas, baseline.params_class(alpha=np.exp(log_a), lambda_=lambda_est), result.fun
 
 
 def ecindex_baseline_groups(T, C, Sub, num_samples=100, baseline="weibull",
                             fraction_initialization=0.7, J=20, mc_samples=1000, group=None):
     """
-    Fits the gamma frailty per subpopulation with a shared unknown baseline from num_samples
-    random initializations and keeps the fit with the lowest objective value.
+    Fits the gamma frailty per subpopulation with a shared unknown baseline from num_samples random initializations and keeps the fit with the lowest objective value.
     - T are the observed times, C the event indicator, Sub the subpopulation labels.
     - num_samples is the number of random initializations.
     - fraction_initialization is the subset fraction used by the initializer.
     - J is the number of quantiles used in the estimation. Requires J >= 2.
     - mc_samples is the number of Monte Carlo draws used for the expected c-index.
     - group: use to calculate the expected c-index of a specific group.
-    Returns the best expected c-index, the gamma parameters per group, the baseline
-    parameters and the objective value of that fit.
+    Returns the best expected c-index, the gamma parameters per group, the baseline parameters and the objective value of that fit.
     """
     G_fitter = KaplanMeierFitter()
     G_fitter.fit(durations=T, event_observed=(1 - C))
@@ -388,12 +383,11 @@ def ecindex_baseline_groups(T, C, Sub, num_samples=100, baseline="weibull",
 
     for _ in range(num_samples):
         # Randomly initialize parameters
-        log_k0s, log_lambda0, log_a0, log_theta0s = random_initialization_gamma_baseline_groups(
+        log_k0s, log_a0, log_c0s = random_initialization_gamma_baseline_groups(
             T, ipcw_weights, Sub, baseline=baseline, subset_frac=fraction_initialization)
         # Estimate parameters
         gammas, baseline_param, loss = estimation_gamma_baseline_groups(
-            T, ipcw_weights, Sub, log_k0s, log_lambda0, log_a0,
-            log_theta0s=log_theta0s, baseline=baseline, J=J)
+            T, ipcw_weights, Sub, log_k0s, log_a0, log_c0s, baseline=baseline, J=J)
 
         if loss < best_loss:
             best_loss = loss
